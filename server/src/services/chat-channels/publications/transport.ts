@@ -54,7 +54,7 @@ import {
   renderPublicationTransportText,
 } from "../../chat-publication-text-parts.js";
 
-import { classifyChatPublicationError } from "../../chat-publication-errors.js";
+import { ChatProviderEditUnconfirmedError, classifyChatPublicationError } from "../../chat-publication-errors.js";
 
 import {
   prepareTeamsInlineImage,
@@ -103,17 +103,36 @@ async function attemptProviderPublication<T>(
 async function editOrPostProviderPublication<T>(
   edit: () => Promise<T>,
   post: () => Promise<T>,
+  telegramEdit?: { threadId: string; messageId: string },
 ): Promise<T> {
   try {
     return await edit();
   } catch (error) {
     // A definite 404 proves the old progress comment no longer exists. It is
     // therefore safe to create a replacement without risking a duplicate.
-    // Ambiguous transport failures must still enter delivery_unknown.
-    if (classifyChatPublicationError(error, 1).kind !== "resource_unavailable")
-      throw error;
-    return await post();
+    const kind = classifyChatPublicationError(error, 1).kind;
+    if (kind === "resource_unavailable") return await post();
+    if (telegramEdit) {
+      // A replayed edit whose first attempt did land is answered with 400
+      // "message is not modified": the message already shows this content.
+      if (isTelegramMessageNotModified(error))
+        return { id: telegramEdit.messageId, threadId: telegramEdit.threadId, raw: {} } as T;
+      // Telegram editMessageText only rewrites the existing message, so an
+      // unconfirmed edit is safe to replay and must not quarantine the chat.
+      if (kind === "delivery_unknown") throw new ChatProviderEditUnconfirmedError(error);
+    }
+    throw error;
   }
+}
+
+function isTelegramMessageNotModified(error: unknown) {
+  if (!(error instanceof Error)) return false;
+  const { name, adapter } = error as Error & { adapter?: unknown };
+  return (
+    name === "ValidationError" &&
+    adapter === "telegram" &&
+    /message is not modified/i.test(error.message)
+  );
 }
 
 function safeCardForPublication(
@@ -209,6 +228,10 @@ function safeCardForPublication(
     }
     const endpointRuntime = await runtimeFor(input.endpoint);
     const thread = endpointRuntime.thread(input.conversation.externalThreadId);
+    const telegramEdit =
+      input.endpoint.provider === "telegram" && input.replaceProviderMessageId
+        ? { threadId: thread.id, messageId: input.replaceProviderMessageId }
+        : undefined;
     const card = safeCardForPublication(input.payload, input.endpoint.provider);
     let attachments: Attachment[] = [];
     let files: FileUpload[] = [];
@@ -329,6 +352,7 @@ function safeCardForPublication(
                   fallbackText: text,
                   ...(files.length ? { files } : {}),
                 }),
+              telegramEdit,
             )
           : await thread.post({
               card,
@@ -352,6 +376,7 @@ function safeCardForPublication(
                   attachmentMessage,
                 ),
               () => thread.post(attachmentMessage),
+              telegramEdit,
             )
           : await thread.post(attachmentMessage),
       );
@@ -396,6 +421,7 @@ function safeCardForPublication(
                   fileMessage,
                 ),
               () => thread.post(fileMessage),
+              telegramEdit,
             )
           : await thread.post(fileMessage),
       );
@@ -429,6 +455,7 @@ function safeCardForPublication(
                 { markdown: text },
               ),
             () => thread.post({ markdown: text }),
+            telegramEdit,
           )
         : await thread.post({ markdown: text }),
     );

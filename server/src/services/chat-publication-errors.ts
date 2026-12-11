@@ -25,6 +25,22 @@ export type ChatPublicationErrorDisposition =
       reason: string;
     };
 
+export const CHAT_PROVIDER_EDIT_UNCONFIRMED = "CHAT_PROVIDER_EDIT_UNCONFIRMED";
+
+/**
+ * An in-place edit of an existing provider message whose outcome is unknown.
+ * Replaying the same edit cannot create a second message, so the outbox may
+ * retry it instead of quarantining the conversation as delivery_unknown.
+ */
+export class ChatProviderEditUnconfirmedError extends Error {
+  readonly code = CHAT_PROVIDER_EDIT_UNCONFIRMED;
+
+  constructor(cause: unknown) {
+    super(text(cause), { cause });
+    this.name = "ChatProviderEditUnconfirmedError";
+  }
+}
+
 function finitePositive(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value > 0
     ? value
@@ -394,6 +410,14 @@ export function classifyChatPublicationError(
   // cases (rate limits, auth, and missing destinations) were handled above.
   if (status !== undefined && status >= 400 && status < 500) {
     return { kind: "failed", reason };
+  }
+
+  if (codes.includes(CHAT_PROVIDER_EDIT_UNCONFIRMED)) {
+    return {
+      kind: "retry",
+      retryAfterMs: Math.min(60_000, 1000 * 2 ** Math.min(attempt, 6)),
+      reason,
+    };
   }
 
   // Adapter NetworkError and ordinary fetch/transport errors are ambiguous:
