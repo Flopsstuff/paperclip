@@ -56,7 +56,7 @@ import {
   renderPublicationTransportText,
 } from "../../chat-publication-text-parts.js";
 
-import { classifyChatPublicationError } from "../../chat-publication-errors.js";
+import { ChatProviderEditUnconfirmedError, classifyChatPublicationError } from "../../chat-publication-errors.js";
 
 import {
   prepareTeamsInlineImage,
@@ -121,9 +121,13 @@ async function editOrPostProviderPublication<T>(
     if (notModifiedResult && isProviderEditUnchangedError(provider, error)) {
       return notModifiedResult();
     }
-    if (classifyChatPublicationError(error, 1).kind !== "resource_unavailable")
-      throw error;
-    return await post();
+    const kind = classifyChatPublicationError(error, 1).kind;
+    if (kind === "resource_unavailable") return await post();
+    // Telegram editMessageText only rewrites the existing message, so an
+    // unconfirmed edit is safe to replay and must not quarantine the chat.
+    if (provider === "telegram" && kind === "delivery_unknown")
+      throw new ChatProviderEditUnconfirmedError(error);
+    throw error;
   }
 }
 
