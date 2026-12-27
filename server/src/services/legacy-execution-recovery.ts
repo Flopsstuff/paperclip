@@ -483,10 +483,11 @@ export async function settleCancelledLegacyPreparation(
 ): Promise<Run | null> {
   if (input.providerDispatchStarted || input.run.runtimeMode !== "legacy" || input.run.status !== "cancelled") return null;
   const issueId = input.run.issueId ?? input.run.contextSnapshot?.issueId;
-  if (typeof issueId !== "string") return null;
   return db.transaction(async tx => {
-    const [task] = await tx.select().from(issues)
-      .where(and(eq(issues.id, issueId), eq(issues.companyId, input.run.companyId))).for("update");
+    // A manual run has no task. Its receipt still proves the stop to the
+    // agent's pause or termination, which otherwise waits on it forever.
+    const [task] = typeof issueId === "string" ? await tx.select().from(issues)
+      .where(and(eq(issues.id, issueId), eq(issues.companyId, input.run.companyId))).for("update") : [];
     // The dispatch gate writes this marker under the same run lock before
     // calling the adapter. A prior owner's local flag cannot disprove handoff.
     const [run] = await tx.select().from(heartbeatRuns)
@@ -495,7 +496,7 @@ export async function settleCancelledLegacyPreparation(
     const recovery = run?.resultJson?.executionRecovery as Record<string, unknown> | undefined;
     // Only a requested Stop qualifies, and only while it is still classified as
     // an unknown outcome: existing wait or bootstrap receipts already decide it.
-    if (!task || !run || run.runtimeMode !== "legacy" || run.status !== "cancelled" || !run.finishedAt
+    if ((issueId != null && !task) || !run || run.runtimeMode !== "legacy" || run.status !== "cancelled" || !run.finishedAt
         || readRunCancellation(run.resultJson)?.expected !== true || recovery !== undefined
         || !legacyExecutionNeedsReconciliation(run)
         || run.processPid || run.processGroupId || run.processStartedAt || run.sessionIdAfter
@@ -524,6 +525,7 @@ export async function settleCancelledLegacyPreparation(
         state: "acknowledged", proof: "preparation_settled", acknowledgedAt: now.toISOString(),
       } } : {}),
     }, updatedAt: now }).where(eq(heartbeatRuns.id, run.id)).returning();
+    if (!task) return settled;
     // The automatic disposition may already have closed the incident with
     // replay blocked, and moved the task to blocked. Correct both verdicts.
     const holds = await tx.select().from(issueRecoveryActions).where(and(

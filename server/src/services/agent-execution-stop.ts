@@ -64,6 +64,7 @@ export async function agentExecutionStopBlocker(db: Db, agentIds: string[]): Pro
     if (run.runtimeMode === "legacy" && !run.processPid && !run.processGroupId &&
         (run.resultJson?.executionCancellation as Record<string, unknown> | undefined)?.state !== "acknowledged" &&
         !(run.executionStage === "settled" && !await runUsedConversationAdapter(db, run)) &&
+        !legacyPreparationSettledBeforeDispatch(run) &&
         !await isCancelledNativeStartup(db, run, coordinators.find(row => row.runId === run.id))) return "legacy_stop_unproven";
   }
   // Release an expired owner only after its cancelled execution has stop proof.
@@ -78,4 +79,13 @@ export async function agentExecutionStopBlocker(db: Db, agentIds: string[]): Pro
     if (!cleared) return "native_finalization_release_raced";
   }
   return null;
+}
+
+/** The owning executor records this receipt only after it unwound without
+ * entering the adapter. A lost PID record never carries it. */
+function legacyPreparationSettledBeforeDispatch(run: typeof heartbeatRuns.$inferSelect) {
+  const recovery = run.resultJson?.executionRecovery as Record<string, unknown> | undefined;
+  return run.executionStage === "settled" && !run.processStartedAt && !run.sessionIdAfter &&
+    recovery?.kind === "bootstrap" && recovery.providerWorkStarted === false &&
+    typeof recovery.preparationSettledAt === "string";
 }

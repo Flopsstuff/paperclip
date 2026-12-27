@@ -7,6 +7,7 @@ import { deleteCompany } from "../../../services/company-deletion.js";
 import { agentLifecycleCompanyDeletion } from "../company-deletion.js";
 import { requireServerAdapter } from "../../../adapters/index.js";
 import { agentExecutionsHaveStopped } from "../../../services/agent-execution-stop.js";
+import { settleCancelledLegacyPreparation } from "../../../services/legacy-execution-recovery.js";
 import { remoteTerminationReceipt } from "../../../services/remote-execution-termination.js";
 import { approvalService } from "../../../services/approvals.js";
 import { updateAgentConfigurationInTransaction } from "../../../services/agent-configuration-transaction.js";
@@ -564,6 +565,46 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       startedAt: new Date(), finishedAt: new Date() }).returning();
     expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(true);
     await db.update(heartbeatRuns).set({ executionStage: "dispatching" }).where(eq(heartbeatRuns.id, run.id));
+    expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(false);
+  });
+
+  it("pauses after a manual conversation run was cancelled before its process started", async () => {
+    const agent = await hire();
+    const stopped = () => ({ companyId, agentId: agent.id, status: "cancelled", errorCode: "agent_paused",
+      invocationSource: "on_demand", triggerDetail: "manual", runtimeMode: "legacy", runtimeModeResolvedAt: new Date(),
+      executionStage: "settled", runnerProfileJson: { adapterDispatch: { adapterType: "cursor" } },
+      startedAt: new Date(), finishedAt: new Date(),
+      resultJson: { stopReason: "paused", cancellation: { source: "control_plane", initiator: { type: "system" },
+        expected: true, reason: "Cancelled due to agent pause", recordedAt: new Date().toISOString() } } });
+    const [run] = await db.insert(heartbeatRuns).values(stopped()).returning();
+    const work = worker(createLifecycleDriver(db, {} as never).runHost);
+    await createAgentLifecycle(db).pauseAgent(agent.id);
+    await work.process(agent.id);
+    expect(await current(agent.id)).toMatchObject({ lifecycleState: "pausing",
+      lifecycleOperation: { pendingReason: "legacy_stop_unproven" } });
+    expect(await settleCancelledLegacyPreparation(db, { run, providerDispatchStarted: true })).toBeNull();
+    expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(false);
+    const settled = await settleCancelledLegacyPreparation(db, { run, providerDispatchStarted: false });
+    expect(settled?.resultJson).toMatchObject({ executionRecovery: { kind: "bootstrap", providerWorkStarted: false } });
+    expect(settled?.resultJson?.executionCancellation).toBeUndefined();
+    await createAgentLifecycle(db).retry(agent.id);
+    await work.process(agent.id);
+    expect((await current(agent.id)).lifecycleState).toBe("paused");
+  });
+
+  it("keeps a conversation run unproven when its process started and the process record was lost", async () => {
+    const agent = await hire();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, status: "cancelled",
+      errorCode: "agent_paused", invocationSource: "on_demand", runtimeMode: "legacy", runtimeModeResolvedAt: new Date(),
+      executionStage: "settled", runnerProfileJson: { adapterDispatch: { adapterType: "cursor" } },
+      startedAt: new Date(), finishedAt: new Date(), processStartedAt: new Date(),
+      resultJson: { cancellation: { source: "control_plane", initiator: { type: "system" },
+        expected: true, reason: "Cancelled due to agent pause", recordedAt: new Date().toISOString() } } }).returning();
+    expect(await settleCancelledLegacyPreparation(db, { run, providerDispatchStarted: false })).toBeNull();
+    expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(false);
+    await db.update(heartbeatRuns).set({ resultJson: { ...run.resultJson, executionRecovery: {
+      kind: "bootstrap", providerWorkStarted: false, preparationSettledAt: new Date().toISOString() } },
+    }).where(eq(heartbeatRuns.id, run.id));
     expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(false);
   });
 
