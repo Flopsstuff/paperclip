@@ -91,6 +91,31 @@ describe("persisted Git workspace source", () => {
     expect(await resolvePersistedGitWorkspaceSource(input)).toBe(original);
   });
 
+  it.each([
+    "git@GitHub.com:Flopsstuff/original.git",
+    "ssh://git@github.com/Flopsstuff/original.git",
+    "https://github.com/Flopsstuff/original",
+    "https://token@github.com/Flopsstuff/original.git/",
+  ])("accepts the recorded repository when the checkout stores it as %s", async origin => {
+    const { original, input } = await fixture();
+    await exec("git", ["-C", original, "remote", "set-url", "origin", origin]);
+    const workspace = { ...input.workspace, repoUrl: "https://github.com/Flopsstuff/original.git" };
+    expect(await resolvePersistedGitWorkspaceSource({ ...input, workspace })).toBe(original);
+  });
+
+  it.each([
+    ["owner", "git@github.com:someone-else/original.git"],
+    ["repository", "git@github.com:Flopsstuff/other.git"],
+    ["host", "git@gitlab.com:Flopsstuff/original.git"],
+  ])("rejects an SSH checkout of a different %s", async (_field, origin) => {
+    const { original, input } = await fixture();
+    await exec("git", ["-C", original, "remote", "set-url", "origin", origin]);
+    const workspace = { ...input.workspace, repoUrl: "https://github.com/Flopsstuff/original.git" };
+    await expect(resolvePersistedGitWorkspaceSource({ ...input, workspace })).rejects.toMatchObject({ resultJson: { workspaceValidation: {
+      reasonCode: "source_repository_mismatch",
+    } } });
+  });
+
   it("rejects a symlink that redirects a managed source into another repository", async () => {
     const { root, original, input } = await fixture();
     const alias = path.join(root, "scoped", "original");
